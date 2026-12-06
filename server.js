@@ -496,6 +496,50 @@ app.post('/friends/respond', requireAuth, async (req, res) => {
   res.json({ success: true });
 });
 
+// Tanıyor olabileceğin kişiler: en az 1 ortak arkadaş, çoktan aza sıralı.
+app.get('/friends-suggestions', requireAuth, rateLimit('suggest', 30, 60000), async (req, res) => {
+  const me = req.userId;
+  try {
+    const { data: mine } = await supabase.from('friendships').select('sender_id, receiver_id, status').or(`sender_id.eq.${me},receiver_id.eq.${me}`);
+    const myFriends = new Set(); const pendingWith = {};
+    (mine || []).forEach(r => {
+      const other = r.sender_id === me ? r.receiver_id : r.sender_id;
+      if (r.status === 'accepted') myFriends.add(other);
+      else if (r.status === 'pending') pendingWith[other] = r.sender_id === me ? 'sent' : 'received';
+    });
+    if (myFriends.size === 0) return res.json([]);
+    const ids = [...myFriends];
+    const [{ data: a }, { data: b }] = await Promise.all([
+      supabase.from('friendships').select('sender_id, receiver_id').eq('status', 'accepted').in('sender_id', ids),
+      supabase.from('friendships').select('sender_id, receiver_id').eq('status', 'accepted').in('receiver_id', ids)
+    ]);
+    const counts = {}; const seen = new Set();
+    [...(a || []), ...(b || [])].forEach(r => {
+      const key = r.sender_id + '|' + r.receiver_id; if (seen.has(key)) return; seen.add(key);
+      [[r.sender_id, r.receiver_id], [r.receiver_id, r.sender_id]].forEach(([friend, cand]) => {
+        if (!myFriends.has(friend) || cand === me || myFriends.has(cand)) return;
+        counts[cand] = (counts[cand] || 0) + 1;
+      });
+    });
+    const candIds = Object.keys(counts).sort((x, y) => counts[y] - counts[x]).slice(0, 100);
+    if (candIds.length === 0) return res.json([]);
+    const [{ data: profiles }, { data: bgs }] = await Promise.all([
+      supabase.from('profiles').select('user_id, display_name, id').in('user_id', candIds),
+      supabase.from('user_backgrounds').select('user_id, avatar_url').in('user_id', candIds)
+    ]);
+    const profMap = {}; (profiles || []).forEach(p => { profMap[p.user_id] = p; });
+    const bgMap = {}; (bgs || []).forEach(x => { bgMap[x.user_id] = x.avatar_url; });
+    res.json(candIds.filter(id => profMap[id]).map(id => ({
+      user_id: id,
+      profile_id: profMap[id].id,
+      display_name: profMap[id].display_name || 'Üye',
+      avatar_url: bgMap[id] || defaultAvatar(profMap[id].display_name),
+      mutual_count: counts[id],
+      pending: pendingWith[id] || null
+    })));
+  } catch (e) { res.status(500).json({ error: 'Öneriler alınamadı.' }); }
+});
+
 // Kendi listen: okunmamış sayıları dahil. Başkasının listesi: sadece herkese açık bilgiler.
 app.get('/friends/:userId', optionalAuth, async (req, res) => {
   const { userId } = req.params;
