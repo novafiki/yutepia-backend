@@ -22,22 +22,22 @@ module.exports = function (app, supabase, fetchWithTimeout) {
   }
 
   const API_TO_TR_GENRE = {
-    'Action': 'Aksiyon', 'Adventure': 'Macera', 'Fantasy': 'Fantezi', 'Drama': 'Dram',
-    'Comedy': 'Komedi', 'Sci-Fi': 'Bilim Kurgu', 'Science-Fiction': 'Bilim Kurgu',
-    'Romance': 'Romantik', 'Mystery': 'Gizem', 'Psychological': 'Psikolojik',
-    'Supernatural': 'Doğaüstü', 'Thriller': 'Gerilim', 'Horror': 'Korku',
-    'Sports': 'Spor', 'Ecchi': 'Ecchi', 'Hentai': '+18', 'Crime': 'Suç',
-    'Family': 'Aile', 'History': 'Tarih', 'Animation': 'Animasyon',
-    'Role-playing (RPG)': 'RPG', 'Shooter': 'FPS', 'Strategy': 'Strateji',
-    'Simulation': 'Simülasyon', 'Indie': 'Bağımsız', 'Open World': 'Açık Dünya'
+    'Action': 'Action', 'Adventure': 'Adventure', 'Fantasy': 'Fantasy', 'Drama': 'Drama',
+    'Comedy': 'Comedy', 'Sci-Fi': 'Sci-Fi', 'Science-Fiction': 'Sci-Fi',
+    'Romance': 'Romance', 'Mystery': 'Mystery', 'Psychological': 'Psychological',
+    'Supernatural': 'Supernatural', 'Thriller': 'Thriller', 'Horror': 'Horror',
+    'Sports': 'Sports', 'Ecchi': 'Ecchi', 'Hentai': '+18', 'Crime': 'Crime',
+    'Family': 'Family', 'History': 'History', 'Animation': 'Animation',
+    'Role-playing (RPG)': 'RPG', 'Shooter': 'FPS', 'Strategy': 'Strategy',
+    'Simulation': 'Simulation', 'Indie': 'Indie', 'Open World': 'Open World'
   };
 
   const GOG_GENRE_SLUGS = {
-    'RPG': 'rpg', 'Action': 'action', 'Aksiyon': 'action', 'Open World': 'open-world',
-    'Açık Dünya': 'open-world', 'Adventure': 'adventure', 'Macera': 'adventure',
-    'Shooter': 'shooter', 'FPS': 'shooter', 'Horror': 'horror', 'Korku': 'horror',
-    'Strategy': 'strategy', 'Strateji': 'strategy', 'Simulation': 'simulation',
-    'Simülasyon': 'simulation', 'Indie': 'indie', 'Survival': 'survival',
+    'RPG': 'rpg', 'Action': 'action', 'Action': 'action', 'Open World': 'open-world',
+    'Open World': 'open-world', 'Adventure': 'adventure', 'Adventure': 'adventure',
+    'Shooter': 'shooter', 'FPS': 'shooter', 'Horror': 'horror', 'Horror': 'horror',
+    'Strategy': 'strategy', 'Strategy': 'strategy', 'Simulation': 'simulation',
+    'Simulation': 'simulation', 'Indie': 'indie', 'Survival': 'survival',
     'Sci-Fi': 'sci-fi', 'Fantasy': 'fantasy'
   };
 
@@ -93,23 +93,23 @@ module.exports = function (app, supabase, fetchWithTimeout) {
         const mediaList = json?.data?.Page?.media || [];
         return mediaList.map(m => {
           const studioName = isManga
-            ? (m.staff?.edges || []).map(e => e.node?.name?.full).filter(Boolean).join(', ') || 'Manga Yayıncısı'
-            : (m.studios?.nodes || []).map(s => s.name).join(', ') || 'Anime Stüdyosu';
+            ? (m.staff?.edges || []).map(e => e.node?.name?.full).filter(Boolean).join(', ') || 'Manga Publisher'
+            : (m.studios?.nodes || []).map(s => s.name).join(', ') || 'Anime Studio';
           let age = 'PG-13';
           if (m.isAdult) age = '18+';
           else if ((m.genres || []).some(g => ['Horror', 'Psychological', 'Thriller', 'Ecchi'].includes(g))) age = 'R-17+';
 
           return {
             external_id: `al_${category}_${m.id}`, category,
-            title: m.title?.english || m.title?.romaji || m.title?.native || 'İçerik',
+            title: m.title?.english || m.title?.romaji || m.title?.native || 'Untitled',
             year: m.startDate?.year || 2020,
             score: m.averageScore ? Number((m.averageScore / 10).toFixed(2)) : 8.1,
             popularity: m.popularity || 15000, favorites: m.favourites || 3000,
             studio: studioName, ageRating: age,
-            episodes: isManga ? `${m.volumes || '?'} Cilt` : `${m.episodes || '?'} Bölüm`,
+            episodes: isManga ? `${m.volumes || '?'} Volumes` : `${m.episodes || '?'} Episodes`,
             genres: toTrGenres(m.genres, m.isAdult),
             poster: m.coverImage?.extraLarge || m.coverImage?.large || '',
-            synopsis: cleanHtml(m.description) || 'Açıklama bulunmuyor.'
+            synopsis: cleanHtml(m.description) || 'No description available.'
           };
         }).filter(it => !filters.studio || it.studio.toLowerCase().includes(filters.studio.toLowerCase()));
       }
@@ -137,7 +137,7 @@ module.exports = function (app, supabase, fetchWithTimeout) {
       if (res.ok) {
         const json = await res.json();
         return (json.products || []).map((p, idx) => {
-          const devs = (p.developers || []).join(', ') || 'Oyun Stüdyosu';
+          const devs = (p.developers || []).join(', ') || 'Game Studio';
           const pubs = (p.publishers || []).join(', ');
           const studioStr = pubs && pubs !== devs ? `${devs} • ${pubs}` : devs;
           if (filters.studio && !studioStr.toLowerCase().includes(filters.studio.toLowerCase())) return null;
@@ -163,7 +163,7 @@ module.exports = function (app, supabase, fetchWithTimeout) {
             episodes: (p.operatingSystems || ['PC']).join(', ').toUpperCase(),
             genres: toTrGenres(rawGenres.slice(0, 6)),
             poster: p.coverVertical || p.coverHorizontal || '',
-            synopsis: `${p.title}, ${studioStr} tarafından geliştirilen ve yayınlanan bir oyundur.`
+            synopsis: `${p.title} is a game developed and published by ${studioStr}.`
           };
         }).filter(Boolean);
       }
@@ -204,11 +204,11 @@ module.exports = function (app, supabase, fetchWithTimeout) {
               score: m.rating || 8.0,
               popularity: Math.max(10000, 200000 - globalIdx * 2200),
               favorites: (m.like_count || 10000) + 5000,
-              studio: 'Sinema Stüdyosu', ageRating: age,
+              studio: 'Film Studio', ageRating: age,
               episodes: m.runtime ? `${m.runtime} dk` : '120 dk',
               genres: toTrGenres(m.genres || []),
               poster: m.large_cover_image || m.medium_cover_image || '',
-              synopsis: cleanHtml(m.description_full || m.synopsis) || 'Açıklama bulunmuyor.'
+              synopsis: cleanHtml(m.description_full || m.synopsis) || 'No description available.'
             };
           });
         }
@@ -249,7 +249,7 @@ module.exports = function (app, supabase, fetchWithTimeout) {
           episodes: `${s.averageRuntime || s.runtime || 45} dk`,
           genres,
           poster: s.image?.original || s.image?.medium || '',
-          synopsis: cleanHtml(s.summary) || 'Açıklama bulunmuyor.'
+          synopsis: cleanHtml(s.summary) || 'No description available.'
         };
       });
 
@@ -283,17 +283,17 @@ module.exports = function (app, supabase, fetchWithTimeout) {
         const globalIdx = startIndex + idx;
         return {
           external_id: `gb_${item.id}`, category: 'cizgi_roman',
-          title: info.title || 'Çizgi Roman',
+          title: info.title || 'Comic',
           year: info.publishedDate ? Number(info.publishedDate.slice(0, 4)) || 2015 : 2015,
           score: info.averageRating ? Number((info.averageRating * 1.95).toFixed(2)) : Number(Math.max(7.4, 9.4 - globalIdx * 0.04).toFixed(2)),
           popularity: Math.max(10000, 160000 - globalIdx * 2100),
           favorites: Math.max(3000, 55000 - globalIdx * 900),
           studio: auth ? `${pub} • ${auth}` : pub,
           ageRating: info.maturityRating === 'MATURE' ? '18+' : 'PG-13',
-          episodes: info.pageCount ? `${info.pageCount} Sayfa` : 'Özel Cilt',
-          genres: ['Süper Kahraman', 'Aksiyon', 'Çizgi Roman'],
+          episodes: info.pageCount ? `${info.pageCount} Pages` : 'Special Edition',
+          genres: ['Superhero', 'Action', 'Comic'],
           poster: rawImg.replace(/^http:\/\//i, 'https://'),
-          synopsis: cleanHtml(info.description) || 'Açıklama bulunmuyor.'
+          synopsis: cleanHtml(info.description) || 'No description available.'
         };
       });
     } catch (e) { return []; }
