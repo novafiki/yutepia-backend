@@ -6,32 +6,73 @@ const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+app.set('trust proxy', 1);
+
+// ================= GÜVENLİK: CORS =================
+const ALLOWED_ORIGINS = new Set([
+  'https://yutepia.com',
+  'https://www.yutepia.com',
+  ...(process.env.EXTRA_ORIGINS ? process.env.EXTRA_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
+]);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true);
+    if (ALLOWED_ORIGINS.has(origin) || /^https:\/\/[a-z0-9-]+\.yutepia\.workers\.dev$/i.test(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
+    return cb(null, false);
+  }
+}));
+app.use(express.json({ limit: '64kb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 55 * 1024 * 1024 } });
-const chatBgUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const voiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 const MAX_USER_QUOTA_BYTES = 50 * 1024 * 1024;
-const MAX_CHAT_BG_BYTES = 10 * 1024 * 1024;
+const DEFAULT_BIO = 'Henüz bir hakkında yazısı eklenmemiş.';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
-  auth: { persistSession: false }
+  auth: { persistSession: false, autoRefreshToken: false }
 });
+
+// Başlangıçta anahtarın rolünü logla (anahtarın kendisi loglanmaz)
+try {
+  const payload = JSON.parse(Buffer.from(String(process.env.SUPABASE_KEY || '').split('.')[1] || '', 'base64').toString('utf8'));
+  console.log(`[guvenlik] SUPABASE_KEY rolü: ${payload.role || 'bilinmiyor'}`);
+} catch (e) {
+  console.log('[guvenlik] SUPABASE_KEY rolü: JWT değil (yeni tip anahtar olabilir)');
+}
 
 const s3 = new S3Client({
   region: 'auto',
   endpoint: process.env.R2_ENDPOINT,
   credentials: { accessKeyId: process.env.R2_ACCESS_KEY, secretAccessKey: process.env.R2_SECRET_KEY }
 });
+const R2_PUBLIC_URL = String(process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
 
 const knownProfileUsers = new Set();
 const gifSearchCache = new Map();
 const groupLastReadCache = new Map();
 let onlineUsersCache = { data: null, expires: 0 };
 
-function cleanFileName(name) { return (name || 'dosya').replace(/[^a-zA-Z0-9._-]/g, '_'); }
+// ================= YARDIMCILAR =================
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
+const isPosInt = (v) => /^\d{1,12}$/.test(String(v ?? ''));
+
+function cleanFileName(name) { return (name || 'dosya').replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120); }
+function cleanText(str, max) {
+  return String(str ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, max);
+}
+function defaultAvatar(name) {
+  return `https://api.dicebear.com/9.x/lorelei/svg?seed=${encodeURIComponent(name || 'Uye')}&backgroundColor=72c7ff`;
+}
+function isAllowedImage(file) { return file && /^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(file.mimetype); }
+function isAllowedAudio(file) { return file && /^audio\//i.test(file.mimetype) && !/svg|html|xml/i.test(file.mimetype); }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
   const controller = new AbortController();
@@ -46,24 +87,86 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
   }
 }
 
+function deleteR2(key) {
+  if (!key) return Promise.resolve();
+  return s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: key })).catch(() => {});
+}
+
+// ================= GÜVENLİK: BASİT HIZ SINIRLAYICI =================
+const rateBuckets = new Map();
+function rateLimit(name, max, windowMs) {
+  return (req, res, next) => {
+    const key = `${name}|${req.userId || req.ip}`;
+    const now = Date.now();
+    let b = rateBuckets.get(key);
+    if (!b || now > b.reset) { b = { count: 0, reset: now + windowMs }; rateBuckets.set(key, b); }
+    b.count++;
+    if (b.count > max) return res.status(429).json({ error: 'Çok fazla istek, biraz bekle.' });
+    next();
+  };
+}
+setInterval(() => { const now = Date.now(); for (const [k, b] of rateBuckets) if (now > b.reset) rateBuckets.delete(k); }, 60000).unref();
+
+// ================= GÜVENLİK: KİMLİK DOĞRULAMA =================
+const tokenCache = new Map();
+async function resolveUser(req) {
+  const h = req.headers.authorization || '';
+  const m = h.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const token = m[1].trim();
+  const cached = tokenCache.get(token);
+  if (cached && Date.now() < cached.expires) return cached.user;
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user) return null;
+    tokenCache.set(token, { user: data.user, expires: Date.now() + 60000 });
+    if (tokenCache.size > 5000) tokenCache.clear();
+    return data.user;
+  } catch (e) { return null; }
+}
+async function requireAuth(req, res, next) {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Oturum geçersiz, lütfen tekrar giriş yap.' });
+  req.user = user; req.userId = user.id;
+  next();
+}
+async function optionalAuth(req, res, next) {
+  const user = await resolveUser(req);
+  if (user) { req.user = user; req.userId = user.id; }
+  next();
+}
+
+async function areFriends(a, b) {
+  if (!isUuid(a) || !isUuid(b)) return false;
+  const { data } = await supabase.from('friendships').select('id')
+    .eq('status', 'accepted')
+    .or(`and(sender_id.eq.${a},receiver_id.eq.${b}),and(sender_id.eq.${b},receiver_id.eq.${a})`)
+    .limit(1);
+  return Boolean(data && data.length);
+}
+async function isGroupMember(userId, groupId) {
+  if (!isUuid(userId) || !isPosInt(groupId)) return false;
+  const { data } = await supabase.from('chat_group_members').select('user_id').eq('group_id', groupId).eq('user_id', userId).limit(1);
+  return Boolean(data && data.length);
+}
+
 // ================= MÜZİK VE KOTA =================
-app.get('/songs', async (req, res) => {
-  const { userId } = req.query;
-  if (!userId) return res.status(400).json({ error: 'Gerekli.' });
+app.get('/songs', requireAuth, async (req, res) => {
   const { data, error } = await supabase
     .from('songs')
     .select('id, user_id, title, url, file_key, file_size, sort_order')
-    .eq('user_id', userId)
+    .eq('user_id', req.userId)
     .order('sort_order', { ascending: true })
     .order('id', { ascending: true });
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) return res.status(500).json({ error: 'Şarkılar alınamadı.' });
   const totalBytes = (data || []).reduce((acc, item) => acc + (Number(item.file_size) || 0), 0);
   res.json({ songs: data || [], totalBytes, maxBytes: MAX_USER_QUOTA_BYTES });
 });
 
-app.post('/upload', upload.single('music'), async (req, res) => {
-  const userId = req.body.userId;
-  if (!userId || !req.file) return res.status(400).json({ error: 'Hata' });
+app.post('/upload', requireAuth, rateLimit('upload', 20, 10 * 60000), upload.single('music'), async (req, res) => {
+  const userId = req.userId;
+  if (!req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
+  if (!isAllowedAudio(req.file)) return res.status(400).json({ error: 'Sadece ses dosyası yüklenebilir.' });
   try {
     const { data: existingSongs } = await supabase.from('songs').select('file_size, sort_order').eq('user_id', userId);
     const usedBytes = (existingSongs || []).reduce((acc, s) => acc + (Number(s.file_size) || 0), 0);
@@ -75,45 +178,43 @@ app.post('/upload', upload.single('music'), async (req, res) => {
     const fileKey = `music/${userId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
 
     await s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey, Body: req.file.buffer, ContentType: req.file.mimetype }));
-    const publicUrl = `${process.env.R2_PUBLIC_URL}/${fileKey}`;
+    const publicUrl = `${R2_PUBLIC_URL}/${fileKey}`;
 
     const { data, error } = await supabase
       .from('songs')
-      .insert([{ title: req.file.originalname, url: publicUrl, user_id: userId, file_key: fileKey, file_size: req.file.size, sort_order: maxOrder }])
+      .insert([{ title: cleanText(req.file.originalname, 150) || 'Şarkı', url: publicUrl, user_id: userId, file_key: fileKey, file_size: req.file.size, sort_order: maxOrder }])
       .select();
     if (error) throw error;
     res.json({ message: 'Yüklendi!', song: data[0] });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Yükleme başarısız.' }); }
 });
 
-app.post('/songs/reorder', async (req, res) => {
-  const { userId, orderedIds } = req.body;
-  if (!userId || !Array.isArray(orderedIds)) return res.status(400).json({ error: 'Geçersiz veri.' });
+app.post('/songs/reorder', requireAuth, async (req, res) => {
+  const { orderedIds } = req.body;
+  if (!Array.isArray(orderedIds) || orderedIds.length > 500 || !orderedIds.every(isPosInt)) return res.status(400).json({ error: 'Geçersiz veri.' });
   try {
-    await Promise.all(orderedIds.map((songId, index) => supabase.from('songs').update({ sort_order: index }).eq('id', songId).eq('user_id', userId)));
+    await Promise.all(orderedIds.map((songId, index) => supabase.from('songs').update({ sort_order: index }).eq('id', songId).eq('user_id', req.userId)));
     res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Sıralama kaydedilemedi.' }); }
 });
 
-app.delete('/songs/:id', async (req, res) => {
+app.delete('/songs/:id', requireAuth, async (req, res) => {
   const { id } = req.params;
-  const { userId } = req.query;
-  if (!userId) return res.status(401).json({ error: 'Yetkisiz' });
+  if (!isPosInt(id)) return res.status(400).json({ error: 'Geçersiz ID' });
   try {
-    const { data: song } = await supabase.from('songs').select('id, file_key').eq('id', id).eq('user_id', userId).single();
+    const { data: song } = await supabase.from('songs').select('id, file_key').eq('id', id).eq('user_id', req.userId).maybeSingle();
     if (!song) return res.status(404).json({ error: 'Bulunamadı' });
     await Promise.all([
-      song.file_key ? s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: song.file_key })).catch(() => {}) : Promise.resolve(),
-      supabase.from('songs').delete().eq('id', id).eq('user_id', userId)
+      deleteR2(song.file_key),
+      supabase.from('songs').delete().eq('id', id).eq('user_id', req.userId)
     ]);
     res.json({ message: 'Silindi' });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Silinemedi.' }); }
 });
 
 // ================= PROFİL YÖNETİMİ =================
-app.get('/profile-settings', async (req, res) => {
-  const { userId } = req.query;
-  if (!userId) return res.json({});
+app.get('/profile-settings', requireAuth, async (req, res) => {
+  const userId = req.userId;
   try {
     const [{ data }, { data: prof }] = await Promise.all([
       supabase.from('user_backgrounds').select('*').eq('user_id', userId).maybeSingle(),
@@ -136,90 +237,98 @@ app.get('/profile-settings', async (req, res) => {
   } catch (err) { res.json({}); }
 });
 
-app.post('/profile/bio', async (req, res) => {
-  const { userId, bio } = req.body;
-  if (!userId) return res.status(400).json({ error: 'Yetkisiz işlem.' });
-  const cleanBio = (bio || '').trim().slice(0, 300);
+app.post('/profile/bio', requireAuth, rateLimit('bio', 20, 60000), async (req, res) => {
+  const cleanBio = cleanText(req.body.bio, 300);
   try {
-    const { error } = await supabase.from('profiles').update({ bio: cleanBio || 'Henüz bir hakkında yazısı eklenmemiş.' }).eq('user_id', userId);
+    const finalBio = cleanBio || DEFAULT_BIO;
+    const { error } = await supabase.from('profiles').update({ bio: finalBio }).eq('user_id', req.userId);
     if (error) throw error;
-    res.json({ success: true, bio: cleanBio || 'Henüz bir hakkında yazısı eklenmemiş.' });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+    res.json({ success: true, bio: finalBio });
+  } catch (err) { res.status(500).json({ error: 'Kaydedilemedi.' }); }
 });
 
-app.post('/username', async (req, res) => {
-  const { userId, username } = req.body;
-  if (!userId || !username) return res.status(400).json({ error: 'Kullanıcı adı boş olamaz.' });
-  const cleanName = username.trim();
+const USERNAME_RE = /^[\p{L}\p{N}_.\- ]{3,20}$/u;
+app.post('/username', requireAuth, rateLimit('username', 10, 60000), async (req, res) => {
+  const cleanName = cleanText(req.body.username, 40);
+  if (!cleanName) return res.status(400).json({ error: 'Kullanıcı adı boş olamaz.' });
   if (cleanName.length < 3 || cleanName.length > 20) return res.status(400).json({ error: '3-20 karakter arasında olmalı.' });
+  if (!USERNAME_RE.test(cleanName)) return res.status(400).json({ error: 'Sadece harf, rakam, boşluk, _ . - kullanılabilir.' });
 
   try {
-    const { data: existing } = await supabase.from('profiles').select('user_id, display_name').ilike('display_name', cleanName);
-    const isTaken = existing && existing.some(p => p.user_id !== userId && p.display_name && p.display_name.toLowerCase() === cleanName.toLowerCase());
+    const pattern = cleanName.replace(/[\\%_]/g, m => '\\' + m);
+    const { data: existing } = await supabase.from('profiles').select('user_id, display_name').ilike('display_name', pattern);
+    const isTaken = existing && existing.some(p => p.user_id !== req.userId && p.display_name && p.display_name.toLowerCase() === cleanName.toLowerCase());
     if (isTaken) return res.status(400).json({ error: 'Bu kullanıcı adı alınmış!' });
 
-    const { error } = await supabase.from('profiles').update({ display_name: cleanName }).eq('user_id', userId);
+    const { error } = await supabase.from('profiles').update({ display_name: cleanName }).eq('user_id', req.userId);
     if (error) throw error;
     onlineUsersCache.expires = 0;
     res.json({ success: true, displayName: cleanName });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Kaydedilemedi.' }); }
 });
 
-app.post('/background', upload.single('background'), async (req, res) => {
-  const userId = req.body.userId;
-  if (!userId || !req.file) return res.status(400).json({ error: 'Hata' });
+app.post('/background', requireAuth, rateLimit('img', 30, 10 * 60000), imageUpload.single('background'), async (req, res) => {
+  const userId = req.userId;
+  if (!req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
+  if (!isAllowedImage(req.file)) return res.status(400).json({ error: 'Sadece resim dosyası yüklenebilir.' });
   try {
     const { data: oldData } = await supabase.from('user_backgrounds').select('file_key').eq('user_id', userId).maybeSingle();
     const fileKey = `backgrounds/${userId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
     await Promise.all([
-      oldData && oldData.file_key ? s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: oldData.file_key })).catch(() => {}) : Promise.resolve(),
+      deleteR2(oldData?.file_key),
       s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey, Body: req.file.buffer, ContentType: req.file.mimetype }))
     ]);
-    const publicUrl = `${process.env.R2_PUBLIC_URL}/${fileKey}`;
+    const publicUrl = `${R2_PUBLIC_URL}/${fileKey}`;
     await supabase.from('user_backgrounds').upsert({ user_id: userId, bg_url: publicUrl, file_key: fileKey }, { onConflict: 'user_id' });
     res.json({ bgUrl: publicUrl });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Yüklenemedi.' }); }
 });
 
-app.post('/avatar', upload.single('avatar'), async (req, res) => {
-  const userId = req.body.userId;
-  if (!userId || !req.file) return res.status(400).json({ error: 'Hata' });
+app.post('/avatar', requireAuth, rateLimit('img', 30, 10 * 60000), imageUpload.single('avatar'), async (req, res) => {
+  const userId = req.userId;
+  if (!req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
+  if (!isAllowedImage(req.file)) return res.status(400).json({ error: 'Sadece resim dosyası yüklenebilir.' });
   try {
     const { data: oldData } = await supabase.from('user_backgrounds').select('avatar_key').eq('user_id', userId).maybeSingle();
     const avatarKey = `avatars/${userId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
     await Promise.all([
-      oldData && oldData.avatar_key ? s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: oldData.avatar_key })).catch(() => {}) : Promise.resolve(),
+      deleteR2(oldData?.avatar_key),
       s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: avatarKey, Body: req.file.buffer, ContentType: req.file.mimetype }))
     ]);
-    const publicUrl = `${process.env.R2_PUBLIC_URL}/${avatarKey}`;
+    const publicUrl = `${R2_PUBLIC_URL}/${avatarKey}`;
     await supabase.from('user_backgrounds').upsert({ user_id: userId, avatar_url: publicUrl, avatar_key: avatarKey }, { onConflict: 'user_id' });
     onlineUsersCache.expires = 0;
     res.json({ avatarUrl: publicUrl });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Yüklenemedi.' }); }
 });
 
-app.post('/theme', async (req, res) => {
-  const { userId, panelColor, panelOpacity, bgOpacity, bgBlur, autoPlay } = req.body;
-  if (!userId) return res.status(401).json({ error: 'Yetkisiz' });
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const clampNum = (v, min, max, def) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def; };
+app.post('/theme', requireAuth, async (req, res) => {
+  const { panelColor, panelOpacity, bgOpacity, bgBlur, autoPlay } = req.body;
   const updatePayload = {
-    user_id: userId,
-    panel_color: panelColor || '#73c8fa',
-    panel_opacity: panelOpacity !== undefined && panelOpacity !== null ? Number(panelOpacity) : 0.48,
-    bg_opacity: bgOpacity !== undefined && bgOpacity !== null ? Number(bgOpacity) : 1.0,
-    bg_blur: bgBlur !== undefined && bgBlur !== null ? Number(bgBlur) : 0
+    user_id: req.userId,
+    panel_color: HEX_RE.test(panelColor || '') ? panelColor : '#73c8fa',
+    panel_opacity: clampNum(panelOpacity, 0, 1, 0.48),
+    bg_opacity: clampNum(bgOpacity, 0, 1, 1.0),
+    bg_blur: clampNum(bgBlur, 0, 25, 0)
   };
   if (autoPlay !== undefined) updatePayload.auto_play = Boolean(autoPlay);
   const { error } = await supabase.from('user_backgrounds').upsert(updatePayload, { onConflict: 'user_id' });
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) return res.status(500).json({ error: 'Kaydedilemedi.' });
   res.json({ success: true });
 });
 
-app.get('/my-profile-id', async (req, res) => {
-  const { userId } = req.query;
-  if (!userId) return res.status(400).json({ error: 'Gerekli' });
+function defaultNameFor(user) {
+  const base = cleanText(String(user?.email || '').split('@')[0], 20).replace(/[^\p{L}\p{N}_.\-]/gu, '');
+  return base.length >= 3 ? base : 'Üye';
+}
+
+app.get('/my-profile-id', requireAuth, async (req, res) => {
+  const userId = req.userId;
   let { data } = await supabase.from('profiles').select('id, display_name').eq('user_id', userId).maybeSingle();
   if (!data) {
-    const { data: inserted } = await supabase.from('profiles').insert([{ user_id: userId, display_name: 'Üye' }]).select('id, display_name').maybeSingle();
+    const { data: inserted } = await supabase.from('profiles').insert([{ user_id: userId, display_name: defaultNameFor(req.user) }]).select('id, display_name').maybeSingle();
     data = inserted;
   }
   if (!data) return res.status(404).json({ error: 'Bulunamadı' });
@@ -227,23 +336,24 @@ app.get('/my-profile-id', async (req, res) => {
   res.json({ profileId: data.id, displayName: data.display_name });
 });
 
-app.get('/user-profile/:id', async (req, res) => {
+app.get('/user-profile/:id', optionalAuth, async (req, res) => {
   const shortId = req.params.id;
-  const viewerId = req.query.viewerId;
+  if (!isPosInt(shortId)) return res.status(400).json({ error: 'Geçersiz ID' });
+  const viewerId = req.userId || null;
 
-  const { data: profile } = await supabase.from('profiles').select('*').eq('id', shortId).maybeSingle();
+  const { data: profile } = await supabase.from('profiles').select('id, user_id, display_name, bio, created_at').eq('id', shortId).maybeSingle();
   if (!profile) return res.status(404).json({ error: 'Bulunamadı' });
   const realUserId = profile.user_id;
 
   const queries = [
-    supabase.from('user_backgrounds').select('*').eq('user_id', realUserId).maybeSingle(),
+    supabase.from('user_backgrounds').select('avatar_url, bg_url, panel_color, panel_opacity, bg_opacity, bg_blur, auto_play').eq('user_id', realUserId).maybeSingle(),
     supabase.from('songs').select('id, title, url, file_size, sort_order').eq('user_id', realUserId).order('sort_order', { ascending: true }).order('id', { ascending: true })
   ];
 
   if (viewerId) {
     queries.push(supabase.from('user_backgrounds').select('auto_play').eq('user_id', viewerId).maybeSingle());
-    if (viewerId !== realUserId) {
-      queries.push(supabase.from('friendships').select('status').or(`and(sender_id.eq.${viewerId},receiver_id.eq.${realUserId}),and(sender_id.eq.${realUserId},receiver_id.eq.${viewerId})`).maybeSingle());
+    if (viewerId !== realUserId && isUuid(realUserId)) {
+      queries.push(supabase.from('friendships').select('status').or(`and(sender_id.eq.${viewerId},receiver_id.eq.${realUserId}),and(sender_id.eq.${realUserId},receiver_id.eq.${viewerId})`).limit(1).maybeSingle());
     }
   }
 
@@ -255,13 +365,14 @@ app.get('/user-profile/:id', async (req, res) => {
 
   res.json({
     realUserId,
+    isOwner: Boolean(viewerId && viewerId === realUserId),
     displayName: profile.display_name,
     createdAt: profile.created_at,
-    bio: profile.bio || 'Henüz bir hakkında yazısı eklenmemiş.',
+    bio: profile.bio || DEFAULT_BIO,
     friendshipStatus: (rel && rel.status) ? rel.status : 'none',
     viewerAutoPlay: viewerSettings?.auto_play === true,
     ownerAutoPlay: settings?.auto_play === true,
-    avatarUrl: settings?.avatar_url || `https://api.dicebear.com/9.x/lorelei/svg?seed=${encodeURIComponent(profile.display_name || 'Anon')}&backgroundColor=72c7ff`,
+    avatarUrl: settings?.avatar_url || defaultAvatar(profile.display_name || 'Anon'),
     bgUrl: settings?.bg_url || '/arkaplan.jpg',
     panelColor: settings?.panel_color || '#73c8fa',
     panelOpacity: settings?.panel_opacity !== null && settings?.panel_opacity !== undefined ? Number(settings.panel_opacity) : 0.48,
@@ -272,33 +383,30 @@ app.get('/user-profile/:id', async (req, res) => {
 });
 
 // ================= ARKADAŞLIK VE AKTİFLİK =================
-app.post('/ping', async (req, res) => {
-  const { userId, defaultName } = req.body;
-  if (!userId) return res.json({ success: false });
-
+app.post('/ping', requireAuth, async (req, res) => {
+  const userId = req.userId;
   const nowIso = new Date().toISOString();
   if (knownProfileUsers.has(userId)) {
     await supabase.from('profiles').update({ last_seen: nowIso }).eq('user_id', userId);
     return res.json({ success: true });
   }
 
+  const defaultName = defaultNameFor(req.user);
   const { data: existingProf } = await supabase.from('profiles').select('id, display_name').eq('user_id', userId).maybeSingle();
   if (!existingProf) {
-    await supabase.from('profiles').insert([{ user_id: userId, display_name: defaultName || 'Üye', last_seen: nowIso }]);
+    await supabase.from('profiles').insert([{ user_id: userId, display_name: defaultName, last_seen: nowIso }]);
   } else {
     const updateObj = { last_seen: nowIso };
-    if (!existingProf.display_name && defaultName) updateObj.display_name = defaultName;
+    if (!existingProf.display_name) updateObj.display_name = defaultName;
     await supabase.from('profiles').update(updateObj).eq('user_id', userId);
   }
   knownProfileUsers.add(userId);
   res.json({ success: true });
 });
 
-app.post('/logout', async (req, res) => {
-  const { userId } = req.body;
-  if (!userId) return res.json({ success: false });
+app.post('/logout', requireAuth, async (req, res) => {
   const pastDate = new Date(Date.now() - 10 * 60000).toISOString();
-  await supabase.from('profiles').update({ last_seen: pastDate }).eq('user_id', userId);
+  await supabase.from('profiles').update({ last_seen: pastDate }).eq('user_id', req.userId);
   onlineUsersCache.expires = 0;
   res.json({ success: true });
 });
@@ -314,15 +422,20 @@ app.get('/online-users', async (req, res) => {
   const userIds = profiles.map(p => p.user_id);
   const { data: bgs } = await supabase.from('user_backgrounds').select('user_id, avatar_url').in('user_id', userIds);
   const bgMap = {}; (bgs || []).forEach(b => { bgMap[b.user_id] = b.avatar_url; });
-  const result = profiles.map(p => ({ ...p, avatar_url: bgMap[p.user_id] || `https://api.dicebear.com/9.x/lorelei/svg?seed=${encodeURIComponent(p.display_name || 'Uye')}&backgroundColor=72c7ff` }));
+  const result = profiles.map(p => ({ ...p, avatar_url: bgMap[p.user_id] || defaultAvatar(p.display_name) }));
   onlineUsersCache = { data: result, expires: Date.now() + 8000 };
   res.json(result);
 });
 
-app.post('/friends/request', async (req, res) => {
-  const { senderId, receiverId } = req.body;
-  if (!senderId || !receiverId) return res.status(400).json({ error: 'Eksik bilgi.' });
+app.post('/friends/request', requireAuth, rateLimit('friendreq', 30, 10 * 60000), async (req, res) => {
+  const senderId = req.userId;
+  const { receiverId } = req.body;
+  if (!isUuid(receiverId)) return res.status(400).json({ error: 'Eksik bilgi.' });
   if (senderId === receiverId) return res.status(400).json({ error: 'Kendinize istek gönderemezsiniz.' });
+
+  const { data: target } = await supabase.from('profiles').select('user_id').eq('user_id', receiverId).maybeSingle();
+  if (!target) return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+
   const { data: existing } = await supabase.from('friendships').select('id, status').or(`and(sender_id.eq.${senderId},receiver_id.eq.${receiverId}),and(sender_id.eq.${receiverId},receiver_id.eq.${senderId})`);
   const record = existing && existing.length > 0 ? existing[0] : null;
 
@@ -332,24 +445,25 @@ app.post('/friends/request', async (req, res) => {
     if (record.status === 'rejected') await supabase.from('friendships').delete().eq('id', record.id);
   }
   const { error } = await supabase.from('friendships').insert({ sender_id: senderId, receiver_id: receiverId, status: 'pending' });
-  if (error) return res.status(500).json({ error: `DB Hatası: ${error.message}` });
+  if (error) return res.status(500).json({ error: 'İstek gönderilemedi.' });
   res.json({ success: true });
 });
 
-app.post('/friends/remove', async (req, res) => {
-  const { userId, friendId } = req.body;
-  if (!userId || !friendId) return res.status(400).json({ error: 'Eksik bilgi.' });
+app.post('/friends/remove', requireAuth, async (req, res) => {
+  const userId = req.userId;
+  const { friendId } = req.body;
+  if (!isUuid(friendId)) return res.status(400).json({ error: 'Eksik bilgi.' });
   try {
     await Promise.all([
       supabase.from('friendships').delete().eq('sender_id', userId).eq('receiver_id', friendId),
       supabase.from('friendships').delete().eq('sender_id', friendId).eq('receiver_id', userId)
     ]);
     res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'İşlem başarısız.' }); }
 });
 
-app.get('/friends/requests/:userId', async (req, res) => {
-  const { userId } = req.params;
+app.get('/friends/requests/:userId', requireAuth, async (req, res) => {
+  const userId = req.userId;
   const { data, error } = await supabase.from('friendships').select('id, sender_id').eq('receiver_id', userId).eq('status', 'pending');
   if (error || !data || data.length === 0) return res.json([]);
 
@@ -361,93 +475,91 @@ app.get('/friends/requests/:userId', async (req, res) => {
   const profMap = {}; (profiles || []).forEach(p => { profMap[p.user_id] = p.display_name; });
   const bgMap = {}; (bgs || []).forEach(b => { bgMap[b.user_id] = b.avatar_url; });
 
-  const result = data.map(reqItem => ({
+  res.json(data.map(reqItem => ({
     id: reqItem.id,
     sender_id: reqItem.sender_id,
     display_name: profMap[reqItem.sender_id] || 'Gizemli Üye',
-    avatar_url: bgMap[reqItem.sender_id] || `https://api.dicebear.com/9.x/lorelei/svg?seed=Anon&backgroundColor=72c7ff`
-  }));
-  res.json(result);
+    avatar_url: bgMap[reqItem.sender_id] || defaultAvatar('Anon')
+  })));
 });
 
-app.post('/friends/respond', async (req, res) => {
+app.post('/friends/respond', requireAuth, async (req, res) => {
   const { requestId, status } = req.body;
-  if (status === 'rejected') {
-    const { error } = await supabase.from('friendships').delete().eq('id', requestId);
-    if (error) return res.status(500).json({ error: error.message });
-  } else {
-    const { error } = await supabase.from('friendships').update({ status }).eq('id', requestId);
-    if (error) return res.status(500).json({ error: error.message });
-  }
+  if (!isPosInt(requestId) || !['accepted', 'rejected'].includes(status)) return res.status(400).json({ error: 'Geçersiz istek.' });
+  const { data: fr } = await supabase.from('friendships').select('id, receiver_id, status').eq('id', requestId).maybeSingle();
+  if (!fr || fr.receiver_id !== req.userId || fr.status !== 'pending') return res.status(403).json({ error: 'Bu isteğe yanıt veremezsin.' });
+
+  const { error } = status === 'rejected'
+    ? await supabase.from('friendships').delete().eq('id', requestId)
+    : await supabase.from('friendships').update({ status: 'accepted' }).eq('id', requestId);
+  if (error) return res.status(500).json({ error: 'İşlem başarısız.' });
   res.json({ success: true });
 });
 
-app.get('/friends/:userId', async (req, res) => {
+// Kendi listen: okunmamış sayıları dahil. Başkasının listesi: sadece herkese açık bilgiler.
+app.get('/friends/:userId', optionalAuth, async (req, res) => {
   const { userId } = req.params;
+  if (!isUuid(userId)) return res.json([]);
+  const isSelf = req.userId === userId;
+
   const { data } = await supabase.from('friendships').select('sender_id, receiver_id').eq('status', 'accepted').or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
   if (!data || data.length === 0) return res.json([]);
 
   const friendIds = data.map(d => d.sender_id === userId ? d.receiver_id : d.sender_id);
 
-  const [{ data: profiles }, { data: bgs }, { data: recentMsgs }] = await Promise.all([
+  const [{ data: profiles }, { data: bgs }, msgRes] = await Promise.all([
     supabase.from('profiles').select('user_id, display_name, id, last_seen').in('user_id', friendIds),
     supabase.from('user_backgrounds').select('user_id, avatar_url').in('user_id', friendIds),
-    supabase.from('messages').select('sender_id, receiver_id, group_id, created_at, is_read').is('group_id', null).or(`sender_id.eq.${userId},receiver_id.eq.${userId}`).order('created_at', { ascending: false }).limit(400)
+    isSelf
+      ? supabase.from('messages').select('sender_id, receiver_id, group_id, created_at, is_read').is('group_id', null).or(`sender_id.eq.${userId},receiver_id.eq.${userId}`).order('created_at', { ascending: false }).limit(400)
+      : Promise.resolve({ data: [] })
   ]);
+  const recentMsgs = msgRes?.data || [];
 
   const lastMsgMap = {}; const unreadFromMap = {};
-  if (recentMsgs) {
-    for (const m of recentMsgs) {
-      if (m.group_id) continue;
-      const otherId = m.sender_id === userId ? m.receiver_id : m.sender_id;
-      if (otherId && !lastMsgMap[otherId]) lastMsgMap[otherId] = m.created_at;
-      if (m.receiver_id === userId && m.is_read === false) unreadFromMap[m.sender_id] = (unreadFromMap[m.sender_id] || 0) + 1;
-    }
+  for (const m of recentMsgs) {
+    if (m.group_id) continue;
+    const otherId = m.sender_id === userId ? m.receiver_id : m.sender_id;
+    if (otherId && !lastMsgMap[otherId]) lastMsgMap[otherId] = m.created_at;
+    if (m.receiver_id === userId && m.is_read === false) unreadFromMap[m.sender_id] = (unreadFromMap[m.sender_id] || 0) + 1;
   }
 
   const profMap = {}; (profiles || []).forEach(p => { profMap[p.user_id] = p; });
   const bgMap = {}; (bgs || []).forEach(b => { bgMap[b.user_id] = b.avatar_url; });
   const twoMinsAgo = new Date(Date.now() - 2 * 60000).toISOString();
 
-  const result = friendIds.map(fid => {
+  res.json(friendIds.map(fid => {
     const prof = profMap[fid];
     if (!prof) return null;
     return {
       user_id: fid,
       profile_id: prof.id,
       display_name: prof.display_name || 'Üye',
-      avatar_url: bgMap[fid] || `https://api.dicebear.com/9.x/lorelei/svg?seed=${encodeURIComponent(prof.display_name || 'Uye')}&backgroundColor=72c7ff`,
+      avatar_url: bgMap[fid] || defaultAvatar(prof.display_name),
       is_online: prof.last_seen > twoMinsAgo,
-      last_message_at: lastMsgMap[fid] || null,
-      unread_count: unreadFromMap[fid] || 0
+      last_message_at: isSelf ? (lastMsgMap[fid] || null) : null,
+      unread_count: isSelf ? (unreadFromMap[fid] || 0) : 0
     };
-  }).filter(Boolean);
-  res.json(result);
+  }).filter(Boolean));
 });
 
 // ================= ÇOK KATMANLI GIF MOTORU =================
-app.get('/chat/gifs', async (req, res) => {
-  const q = (req.query.q || '').trim().toLowerCase();
+app.get('/chat/gifs', rateLimit('gif', 60, 60000), async (req, res) => {
+  const q = cleanText(req.query.q, 60).toLowerCase();
   const cacheKey = q || '__trending__';
   const cached = gifSearchCache.get(cacheKey);
-  if (cached && Date.now() < cached.expires) {
-    return res.json({ gifs: cached.gifs });
-  }
+  if (cached && Date.now() < cached.expires) return res.json({ gifs: cached.gifs });
 
   const collectedUrls = [];
   const addUniqueUrl = (u) => {
-    if (u && typeof u === 'string' && u.startsWith('http') && !collectedUrls.includes(u)) {
-      collectedUrls.push(u);
-    }
+    if (u && typeof u === 'string' && isAllowedGifUrl(u) && !collectedUrls.includes(u)) collectedUrls.push(u);
   };
 
   try {
     const tenorApiUrl = q
       ? `https://g.tenor.com/v1/search?q=${encodeURIComponent(q)}&key=LIVDSRZULELA&limit=28&media_filter=minimal`
       : `https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=28&media_filter=minimal`;
-    const tRes = await fetchWithTimeout(tenorApiUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-    }, 2800);
+    const tRes = await fetchWithTimeout(tenorApiUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } }, 2800);
     if (tRes.ok) {
       const tJson = await tRes.json();
       (tJson.results || []).forEach(item => {
@@ -460,17 +572,12 @@ app.get('/chat/gifs', async (req, res) => {
   if (collectedUrls.length < 6) {
     try {
       const searchSlug = q ? encodeURIComponent(q.replace(/\s+/g, '-')) : 'anime-happy';
-      const tenorWebUrl = `https://tenor.com/search/${searchSlug}-gifs`;
-      const webRes = await fetchWithTimeout(tenorWebUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml'
-        }
+      const webRes = await fetchWithTimeout(`https://tenor.com/search/${searchSlug}-gifs`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'text/html,application/xhtml+xml' }
       }, 3500);
       if (webRes.ok) {
         const html = await webRes.text();
-        const matches = html.match(/https:\/\/media1?\.tenor\.com\/(?:m|images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.gif/g) || [];
-        matches.forEach(url => addUniqueUrl(url));
+        (html.match(/https:\/\/media1?\.tenor\.com\/(?:m|images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.gif/g) || []).forEach(addUniqueUrl);
       }
     } catch (e) {}
   }
@@ -484,9 +591,7 @@ app.get('/chat/gifs', async (req, res) => {
       const gRes = await fetchWithTimeout(giphyUrl, {}, 2800);
       if (gRes.ok) {
         const gJson = await gRes.json();
-        (gJson.data || []).forEach(item => {
-          addUniqueUrl(item.images?.fixed_height_small?.url || item.images?.fixed_height?.url || item.images?.original?.url);
-        });
+        (gJson.data || []).forEach(item => addUniqueUrl(item.images?.fixed_height_small?.url || item.images?.fixed_height?.url || item.images?.original?.url));
       }
     } catch (e) {}
   }
@@ -494,30 +599,53 @@ app.get('/chat/gifs', async (req, res) => {
   const finalGifs = collectedUrls.slice(0, 30);
   if (finalGifs.length > 0) {
     gifSearchCache.set(cacheKey, { gifs: finalGifs, expires: Date.now() + 5 * 60000 });
+    if (gifSearchCache.size > 500) gifSearchCache.clear();
   }
   res.json({ gifs: finalGifs });
 });
 
 // ================= SOHBET VE GRUP SİSTEMİ =================
-app.post('/chat/mark-read', async (req, res) => {
-  const { readerId, senderId } = req.body;
-  if (!readerId || !senderId) return res.json({ success: false });
+function isAllowedGifUrl(u) {
   try {
-    await supabase.from('messages').update({ is_read: true }).eq('receiver_id', readerId).eq('sender_id', senderId).eq('is_read', false);
-    res.json({ success: true });
-  } catch (err) { res.json({ success: true }); }
+    const url = new URL(u);
+    if (url.protocol !== 'https:') return false;
+    return /(^|\.)giphy\.com$/i.test(url.hostname) || /(^|\.)tenor\.com$/i.test(url.hostname);
+  } catch (e) { return false; }
+}
+function isOwnR2Url(u, prefix) {
+  if (!R2_PUBLIC_URL || typeof u !== 'string') return false;
+  return u.startsWith(`${R2_PUBLIC_URL}/${prefix}`) && !/["'<>\s\\]/.test(u);
+}
+
+app.post('/chat/mark-read', requireAuth, async (req, res) => {
+  const { senderId } = req.body;
+  if (!isUuid(senderId)) return res.json({ success: false });
+  try {
+    await supabase.from('messages').update({ is_read: true }).eq('receiver_id', req.userId).eq('sender_id', senderId).eq('is_read', false);
+  } catch (err) {}
+  res.json({ success: true });
 });
 
-app.post('/chat/groups/create', async (req, res) => {
-  const { name, creatorId, memberIds } = req.body;
-  if (!name || !creatorId) return res.status(400).json({ error: 'Grup adı gerekli.' });
-  const cleanName = name.trim().slice(0, 35);
+app.post('/chat/groups/create', requireAuth, rateLimit('groupcreate', 10, 10 * 60000), async (req, res) => {
+  const creatorId = req.userId;
+  const { name, memberIds } = req.body;
+  const cleanName = cleanText(name, 35);
+  if (!cleanName) return res.status(400).json({ error: 'Grup adı gerekli.' });
   const avatarUrl = `https://api.dicebear.com/9.x/shapes/svg?seed=${encodeURIComponent(cleanName)}&backgroundColor=72c7ff`;
 
   try {
+    // Sadece kabul edilmiş arkadaşlar gruba eklenebilir
+    const requested = Array.from(new Set((Array.isArray(memberIds) ? memberIds : []).filter(isUuid))).slice(0, 100);
+    let allowed = [];
+    if (requested.length > 0) {
+      const { data: fr } = await supabase.from('friendships').select('sender_id, receiver_id').eq('status', 'accepted').or(`sender_id.eq.${creatorId},receiver_id.eq.${creatorId}`);
+      const friendSet = new Set((fr || []).map(f => f.sender_id === creatorId ? f.receiver_id : f.sender_id));
+      allowed = requested.filter(id => friendSet.has(id));
+    }
+
     const { data: group, error: gErr } = await supabase.from('chat_groups').insert([{ name: cleanName, avatar_url: avatarUrl, created_by: creatorId }]).select().single();
     if (gErr) throw gErr;
-    const allMembers = Array.from(new Set([creatorId, ...(Array.isArray(memberIds) ? memberIds : [])]));
+    const allMembers = Array.from(new Set([creatorId, ...allowed]));
     const nowIso = new Date().toISOString();
     const memberRows = allMembers.map(uid => {
       groupLastReadCache.set(`${uid}_${group.id}`, nowIso);
@@ -525,23 +653,22 @@ app.post('/chat/groups/create', async (req, res) => {
     });
     await supabase.from('chat_group_members').insert(memberRows);
     res.json({ success: true, group });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Grup oluşturulamadı.' }); }
 });
 
-app.post('/chat/groups/mark-read', async (req, res) => {
-  const { userId, groupId } = req.body;
-  if (!userId || !groupId) return res.json({ success: false });
+app.post('/chat/groups/mark-read', requireAuth, async (req, res) => {
+  const { groupId } = req.body;
+  if (!isPosInt(groupId)) return res.json({ success: false });
   const nowIso = new Date().toISOString();
-  groupLastReadCache.set(`${userId}_${groupId}`, nowIso);
+  groupLastReadCache.set(`${req.userId}_${groupId}`, nowIso);
   try {
-    await supabase.from('chat_group_members').update({ last_read_at: nowIso }).eq('user_id', userId).eq('group_id', groupId);
+    await supabase.from('chat_group_members').update({ last_read_at: nowIso }).eq('user_id', req.userId).eq('group_id', groupId);
   } catch (err) {}
   res.json({ success: true });
 });
 
-app.get('/chat/groups/:userId', async (req, res) => {
-  const { userId } = req.params;
-  if (!userId) return res.json([]);
+app.get('/chat/groups/:userId', requireAuth, async (req, res) => {
+  const userId = req.userId;
   try {
     const { data: memberships } = await supabase.from('chat_group_members').select('*').eq('user_id', userId);
     if (!memberships || memberships.length === 0) return res.json([]);
@@ -555,21 +682,18 @@ app.get('/chat/groups/:userId', async (req, res) => {
     });
 
     const [{ data: groups }, { data: allMembers }, { data: recentGroupMsgs }] = await Promise.all([
-      supabase.from('chat_groups').select('*').in('id', groupIds),
+      supabase.from('chat_groups').select('id, name, avatar_url, created_by, created_at').in('id', groupIds),
       supabase.from('chat_group_members').select('group_id, user_id').in('group_id', groupIds),
       supabase.from('messages').select('group_id, sender_id, created_at').in('group_id', groupIds).order('created_at', { ascending: false }).limit(300)
     ]);
 
     const lastGroupMsgMap = {};
     const unreadCountMap = {};
-
-    if (recentGroupMsgs) {
-      for (const gm of recentGroupMsgs) {
-        if (!gm.group_id) continue;
-        if (!lastGroupMsgMap[gm.group_id]) lastGroupMsgMap[gm.group_id] = gm.created_at;
-        if (gm.sender_id !== userId && new Date(gm.created_at) > new Date(lastReadMap[gm.group_id])) {
-          unreadCountMap[gm.group_id] = (unreadCountMap[gm.group_id] || 0) + 1;
-        }
+    for (const gm of (recentGroupMsgs || [])) {
+      if (!gm.group_id) continue;
+      if (!lastGroupMsgMap[gm.group_id]) lastGroupMsgMap[gm.group_id] = gm.created_at;
+      if (gm.sender_id !== userId && new Date(gm.created_at) > new Date(lastReadMap[gm.group_id])) {
+        unreadCountMap[gm.group_id] = (unreadCountMap[gm.group_id] || 0) + 1;
       }
     }
 
@@ -582,14 +706,14 @@ app.get('/chat/groups/:userId', async (req, res) => {
       last_message_at: lastGroupMsgMap[g.id] || g.created_at,
       unread_count: unreadCountMap[g.id] || 0
     }));
-
     result.sort((a, b) => new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime());
     res.json(result);
   } catch (err) { res.json([]); }
 });
 
-app.get('/chat/groups/:groupId/members', async (req, res) => {
+app.get('/chat/groups/:groupId/members', requireAuth, async (req, res) => {
   const { groupId } = req.params;
+  if (!(await isGroupMember(req.userId, groupId))) return res.status(403).json({ error: 'Bu grubun üyesi değilsin.' });
   const { data: members } = await supabase.from('chat_group_members').select('user_id, joined_at').eq('group_id', groupId);
   if (!members) return res.json([]);
   const ids = members.map(m => m.user_id);
@@ -598,61 +722,65 @@ app.get('/chat/groups/:groupId/members', async (req, res) => {
     supabase.from('profiles').select('user_id, display_name').in('user_id', ids),
     supabase.from('user_backgrounds').select('user_id, avatar_url').in('user_id', ids)
   ]);
-  const result = members.map(m => {
+  res.json(members.map(m => {
     const p = profs?.find(x => x.user_id === m.user_id);
     const b = bgs?.find(x => x.user_id === m.user_id);
     return {
       user_id: m.user_id,
       display_name: p?.display_name || 'Üye',
       joined_at: m.joined_at,
-      avatar_url: b?.avatar_url || `https://api.dicebear.com/9.x/lorelei/svg?seed=${encodeURIComponent(p?.display_name || 'Uye')}&backgroundColor=72c7ff`
+      avatar_url: b?.avatar_url || defaultAvatar(p?.display_name)
     };
-  });
-  res.json(result);
+  }));
 });
 
-app.post('/chat/groups/:groupId/avatar', upload.single('avatar'), async (req, res) => {
+app.post('/chat/groups/:groupId/avatar', requireAuth, rateLimit('img', 30, 10 * 60000), imageUpload.single('avatar'), async (req, res) => {
   const { groupId } = req.params;
-  const { userId } = req.body;
+  if (!isPosInt(groupId)) return res.status(400).json({ error: 'Geçersiz grup.' });
   if (!req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
+  if (!isAllowedImage(req.file)) return res.status(400).json({ error: 'Sadece resim dosyası yüklenebilir.' });
 
-  const { data: group } = await supabase.from('chat_groups').select('*').eq('id', groupId).single();
-  if (!group || group.created_by !== userId) return res.status(403).json({ error: 'Sadece grup yöneticisi resmi değiştirebilir.' });
+  const { data: group } = await supabase.from('chat_groups').select('id, created_by, avatar_key').eq('id', groupId).maybeSingle();
+  if (!group || group.created_by !== req.userId) return res.status(403).json({ error: 'Sadece grup yöneticisi resmi değiştirebilir.' });
 
-  if (group.avatar_key) {
-    await s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: group.avatar_key })).catch(() => {});
-  }
-
-  const avatarKey = `groups/${groupId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
-  await s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: avatarKey, Body: req.file.buffer, ContentType: req.file.mimetype }));
-  const publicUrl = `${process.env.R2_PUBLIC_URL}/${avatarKey}`;
-
-  await supabase.from('chat_groups').update({ avatar_url: publicUrl, avatar_key: avatarKey }).eq('id', groupId);
-  res.json({ success: true, avatarUrl: publicUrl });
+  try {
+    await deleteR2(group.avatar_key);
+    const avatarKey = `groups/${groupId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
+    await s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: avatarKey, Body: req.file.buffer, ContentType: req.file.mimetype }));
+    const publicUrl = `${R2_PUBLIC_URL}/${avatarKey}`;
+    await supabase.from('chat_groups').update({ avatar_url: publicUrl, avatar_key: avatarKey }).eq('id', groupId);
+    res.json({ success: true, avatarUrl: publicUrl });
+  } catch (e) { res.status(500).json({ error: 'Yüklenemedi.' }); }
 });
 
-app.post('/chat/groups/:groupId/transfer', async (req, res) => {
+app.post('/chat/groups/:groupId/transfer', requireAuth, async (req, res) => {
   const { groupId } = req.params;
-  const { userId, newAdminId } = req.body;
+  const { newAdminId } = req.body;
+  if (!isPosInt(groupId) || !isUuid(newAdminId)) return res.status(400).json({ error: 'Geçersiz istek.' });
 
-  const { data: group } = await supabase.from('chat_groups').select('created_by').eq('id', groupId).single();
-  if (!group || group.created_by !== userId) return res.status(403).json({ error: 'Yetkiniz yok.' });
+  const { data: group } = await supabase.from('chat_groups').select('created_by').eq('id', groupId).maybeSingle();
+  if (!group || group.created_by !== req.userId) return res.status(403).json({ error: 'Yetkiniz yok.' });
+  if (!(await isGroupMember(newAdminId, groupId))) return res.status(400).json({ error: 'Bu kişi grubun üyesi değil.' });
 
   await supabase.from('chat_groups').update({ created_by: newAdminId }).eq('id', groupId);
   res.json({ success: true });
 });
 
-app.post('/chat/groups/:groupId/leave', async (req, res) => {
+app.post('/chat/groups/:groupId/leave', requireAuth, async (req, res) => {
   const { groupId } = req.params;
-  const { userId, targetId } = req.body;
-  const target = targetId || userId;
+  const userId = req.userId;
+  const { targetId } = req.body;
+  if (!isPosInt(groupId)) return res.status(400).json({ error: 'Geçersiz grup.' });
+  const target = targetId ? targetId : userId;
+  if (!isUuid(target)) return res.status(400).json({ error: 'Geçersiz kullanıcı.' });
 
-  const { data: group } = await supabase.from('chat_groups').select('*').eq('id', groupId).single();
+  const { data: group } = await supabase.from('chat_groups').select('id, created_by, avatar_key').eq('id', groupId).maybeSingle();
   if (!group) return res.status(404).json({ error: 'Grup bulunamadı' });
 
   if (target !== userId && group.created_by !== userId) {
     return res.status(403).json({ error: 'Sadece grup yöneticisi üyeleri çıkarabilir.' });
   }
+  if (!(await isGroupMember(target, groupId))) return res.status(404).json({ error: 'Üye bulunamadı.' });
 
   await supabase.from('chat_group_members').delete().eq('group_id', groupId).eq('user_id', target);
   groupLastReadCache.delete(`${target}_${groupId}`);
@@ -661,16 +789,7 @@ app.post('/chat/groups/:groupId/leave', async (req, res) => {
 
   if (!remaining || remaining.length === 0) {
     const { data: grpMsgs } = await supabase.from('messages').select('attachment_key').eq('group_id', groupId);
-    const deletePromises = [];
-    if (group.avatar_key) {
-      deletePromises.push(s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: group.avatar_key })).catch(() => {}));
-    }
-    (grpMsgs || []).forEach(m => {
-      if (m.attachment_key) {
-        deletePromises.push(s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: m.attachment_key })).catch(() => {}));
-      }
-    });
-    await Promise.all(deletePromises);
+    await Promise.all([deleteR2(group.avatar_key), ...(grpMsgs || []).map(m => deleteR2(m.attachment_key))]);
     await supabase.from('messages').delete().eq('group_id', groupId);
     await supabase.from('chat_groups').delete().eq('id', groupId);
     return res.json({ success: true, deleted: true });
@@ -679,59 +798,84 @@ app.post('/chat/groups/:groupId/leave', async (req, res) => {
   if (group.created_by === target) {
     await supabase.from('chat_groups').update({ created_by: remaining[0].user_id }).eq('id', groupId);
   }
-
   res.json({ success: true, deleted: false });
 });
 
-app.get('/chat/messages', async (req, res) => {
-  const { user1, user2 } = req.query;
-  if (!user1 || !user2) return res.status(400).json({ error: 'Eksik bilgi.' });
-  const { data, error } = await supabase.from('messages').select('*').is('group_id', null).or(`and(sender_id.eq.${user1},receiver_id.eq.${user2}),and(sender_id.eq.${user2},receiver_id.eq.${user1})`).order('created_at', { ascending: true }).limit(250);
-  if (error) return res.status(500).json({ error: error.message });
-  res.json(data || []);
+app.get('/chat/messages', requireAuth, async (req, res) => {
+  const user1 = req.userId;
+  const { user2 } = req.query;
+  if (!isUuid(user2)) return res.status(400).json({ error: 'Eksik bilgi.' });
+  const { data, error } = await supabase.from('messages').select('*').is('group_id', null).or(`and(sender_id.eq.${user1},receiver_id.eq.${user2}),and(sender_id.eq.${user2},receiver_id.eq.${user1})`).order('created_at', { ascending: false }).limit(250);
+  if (error) return res.status(500).json({ error: 'Mesajlar alınamadı.' });
+  res.json((data || []).reverse());
 });
 
-app.get('/chat/group-messages', async (req, res) => {
+app.get('/chat/group-messages', requireAuth, async (req, res) => {
   const { groupId } = req.query;
-  if (!groupId) return res.status(400).json({ error: 'Grup ID gerekli.' });
+  if (!isPosInt(groupId)) return res.status(400).json({ error: 'Grup ID gerekli.' });
+  if (!(await isGroupMember(req.userId, groupId))) return res.status(403).json({ error: 'Bu grubun üyesi değilsin.' });
   try {
-    const { data: msgs, error } = await supabase.from('messages').select('*').eq('group_id', groupId).order('created_at', { ascending: true }).limit(250);
+    const { data: msgs, error } = await supabase.from('messages').select('*').eq('group_id', groupId).order('created_at', { ascending: false }).limit(250);
     if (error) throw error;
-    const senderIds = Array.from(new Set((msgs || []).map(m => m.sender_id)));
-    let nameMap = {};
+    const ordered = (msgs || []).reverse();
+    const senderIds = Array.from(new Set(ordered.map(m => m.sender_id)));
+    const nameMap = {};
     if (senderIds.length > 0) {
       const { data: profs } = await supabase.from('profiles').select('user_id, display_name').in('user_id', senderIds);
       (profs || []).forEach(p => { nameMap[p.user_id] = p.display_name; });
     }
-    const enriched = (msgs || []).map(m => ({ ...m, sender_name: nameMap[m.sender_id] || 'Üye' }));
-    res.json(enriched);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+    res.json(ordered.map(m => ({ ...m, sender_name: nameMap[m.sender_id] || 'Üye' })));
+  } catch (err) { res.status(500).json({ error: 'Mesajlar alınamadı.' }); }
 });
 
-app.post('/chat/upload-voice', voiceUpload.single('voice'), async (req, res) => {
-  const { senderId } = req.body;
-  if (!senderId || !req.file) return res.status(400).json({ error: 'Ses kaydı bulunamadı.' });
+app.post('/chat/upload-voice', requireAuth, rateLimit('voice', 30, 10 * 60000), voiceUpload.single('voice'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Ses kaydı bulunamadı.' });
+  if (!isAllowedAudio(req.file) && req.file.mimetype !== 'application/octet-stream') return res.status(400).json({ error: 'Geçersiz ses dosyası.' });
   try {
-    const fileKey = `chat_voice/${senderId}/${Date.now()}-sesli_mesaj.webm`;
-    await s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey, Body: req.file.buffer, ContentType: req.file.mimetype || 'audio/webm' }));
-    const publicUrl = `${process.env.R2_PUBLIC_URL}/${fileKey}`;
+    const fileKey = `chat_voice/${req.userId}/${Date.now()}-sesli_mesaj.webm`;
+    await s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey, Body: req.file.buffer, ContentType: 'audio/webm' }));
+    const publicUrl = `${R2_PUBLIC_URL}/${fileKey}`;
     res.json({ publicUrl, fileKey, fileName: 'Sesli Mesaj', fileSize: req.file.size });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Yüklenemedi.' }); }
 });
 
-app.post('/chat/send', async (req, res) => {
-  const { senderId, receiverId, groupId, content, attachmentUrl, attachmentKey, attachmentName, attachmentType, attachmentSize } = req.body;
-  if (!senderId || (!receiverId && !groupId)) return res.status(400).json({ error: 'Gönderici veya alıcı/grup eksik.' });
+app.post('/chat/send', requireAuth, rateLimit('send', 60, 60000), async (req, res) => {
+  const senderId = req.userId;
+  const { receiverId, groupId, content, attachmentUrl, attachmentKey, attachmentType, attachmentSize } = req.body;
+  if (!receiverId && !groupId) return res.status(400).json({ error: 'Alıcı veya grup eksik.' });
+
+  // Alıcı / grup yetkisi
+  if (groupId) {
+    if (!(await isGroupMember(senderId, groupId))) return res.status(403).json({ error: 'Bu grubun üyesi değilsin.' });
+  } else {
+    if (!isUuid(receiverId)) return res.status(400).json({ error: 'Geçersiz alıcı.' });
+    if (!(await areFriends(senderId, receiverId))) return res.status(403).json({ error: 'Sadece arkadaşlarına mesaj gönderebilirsin.' });
+  }
+
+  // İçerik ve ek doğrulama
+  const cleanContent = cleanText(content, 2000);
+  let att = { url: null, key: null, name: null, type: null, size: 0 };
+  if (attachmentUrl) {
+    if (attachmentType === 'gif' && isAllowedGifUrl(attachmentUrl) && !/["'<>\s\\]/.test(attachmentUrl)) {
+      att = { url: attachmentUrl, key: null, name: 'animasyon.gif', type: 'gif', size: 0 };
+    } else if (attachmentType === 'audio/webm' && typeof attachmentKey === 'string' && attachmentKey.startsWith(`chat_voice/${senderId}/`) && /^[\w\/.-]+$/.test(attachmentKey) && attachmentUrl === `${R2_PUBLIC_URL}/${attachmentKey}`) {
+      att = { url: attachmentUrl, key: attachmentKey, name: 'Sesli Mesaj', type: 'audio/webm', size: Math.max(0, Math.min(Number(attachmentSize) || 0, 20 * 1024 * 1024)) };
+    } else {
+      return res.status(400).json({ error: 'Geçersiz ek dosya.' });
+    }
+  }
+  if (!cleanContent && !att.url) return res.status(400).json({ error: 'Boş mesaj gönderilemez.' });
+
   try {
     const insertPayload = {
       sender_id: senderId,
       receiver_id: groupId ? null : receiverId,
-      content: content || '',
-      attachment_url: attachmentUrl || null,
-      attachment_key: attachmentKey || null,
-      attachment_name: attachmentName || null,
-      attachment_type: attachmentType || null,
-      attachment_size: Number(attachmentSize) || 0,
+      content: cleanContent,
+      attachment_url: att.url,
+      attachment_key: att.key,
+      attachment_name: att.name,
+      attachment_type: att.type,
+      attachment_size: att.size,
       is_large_file: false,
       expires_at: null,
       is_expired_deleted: false,
@@ -745,59 +889,71 @@ app.post('/chat/send', async (req, res) => {
     if (groupId) {
       const readIso = data?.created_at || new Date().toISOString();
       groupLastReadCache.set(`${senderId}_${groupId}`, readIso);
-      supabase.from('chat_group_members').update({ last_read_at: readIso }).eq('user_id', senderId).eq('group_id', groupId).then(() => {}).catch(() => {});
+      supabase.from('chat_group_members').update({ last_read_at: readIso }).eq('user_id', senderId).eq('group_id', groupId).then(() => {}, () => {});
     }
-
     res.json({ success: true, message: data });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Mesaj gönderilemedi.' }); }
 });
 
-app.post('/chat/pin', async (req, res) => {
+app.post('/chat/pin', requireAuth, async (req, res) => {
   const { messageId, isPinned } = req.body;
-  if (!messageId) return res.status(400).json({ error: 'Mesaj ID gerekli.' });
+  if (!isPosInt(messageId)) return res.status(400).json({ error: 'Mesaj ID gerekli.' });
   try {
+    const { data: msg } = await supabase.from('messages').select('id, sender_id, receiver_id, group_id').eq('id', messageId).maybeSingle();
+    if (!msg) return res.status(404).json({ error: 'Mesaj bulunamadı.' });
+    const allowed = msg.group_id
+      ? await isGroupMember(req.userId, msg.group_id)
+      : (msg.sender_id === req.userId || msg.receiver_id === req.userId);
+    if (!allowed) return res.status(403).json({ error: 'Yetkiniz yok.' });
+
     const { data, error } = await supabase.from('messages').update({ is_pinned: Boolean(isPinned) }).eq('id', messageId).select().single();
     if (error) throw error;
     res.json({ success: true, message: data });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'İşlem başarısız.' }); }
 });
 
-app.post('/chat/background', (req, res) => {
-  chatBgUpload.single('chatBg')(req, res, async (err) => {
-    if (err) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'Sohbet arka planı maksimum 10 MB olabilir!' : err.message });
-    const userId = req.body.userId;
-    if (!userId || !req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
-    if (req.file.size > MAX_CHAT_BG_BYTES) return res.status(400).json({ error: 'Sohbet arka planı maksimum 10 MB olabilir!' });
+app.post('/chat/background', requireAuth, (req, res) => {
+  imageUpload.single('chatBg')(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'Sohbet arka planı maksimum 10 MB olabilir!' : 'Yükleme hatası.' });
+    const userId = req.userId;
+    if (!req.file) return res.status(400).json({ error: 'Dosya seçilmedi.' });
+    if (!isAllowedImage(req.file)) return res.status(400).json({ error: 'Sadece resim dosyası yüklenebilir.' });
 
     try {
       const { data: oldData } = await supabase.from('user_backgrounds').select('chat_bg_key').eq('user_id', userId).maybeSingle();
       const fileKey = `chat_backgrounds/${userId}/${Date.now()}-${cleanFileName(req.file.originalname)}`;
       await Promise.all([
-        oldData && oldData.chat_bg_key ? s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: oldData.chat_bg_key })).catch(() => {}) : Promise.resolve(),
+        deleteR2(oldData?.chat_bg_key),
         s3.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey, Body: req.file.buffer, ContentType: req.file.mimetype }))
       ]);
-      const publicUrl = `${process.env.R2_PUBLIC_URL}/${fileKey}`;
+      const publicUrl = `${R2_PUBLIC_URL}/${fileKey}`;
       await supabase.from('user_backgrounds').upsert({ user_id: userId, chat_bg_url: publicUrl, chat_bg_key: fileKey }, { onConflict: 'user_id' });
       res.json({ chatBgUrl: publicUrl });
-    } catch (uploadErr) { res.status(500).json({ error: uploadErr.message }); }
+    } catch (uploadErr) { res.status(500).json({ error: 'Yüklenemedi.' }); }
   });
 });
 
-app.post('/chat/background/reset', async (req, res) => {
-  const { userId } = req.body;
-  if (!userId) return res.status(400).json({ error: 'Yetkisiz' });
+app.post('/chat/background/reset', requireAuth, async (req, res) => {
+  const userId = req.userId;
   try {
     const { data: oldData } = await supabase.from('user_backgrounds').select('chat_bg_key').eq('user_id', userId).maybeSingle();
     await Promise.all([
-      oldData && oldData.chat_bg_key ? s3.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: oldData.chat_bg_key })).catch(() => {}) : Promise.resolve(),
+      deleteR2(oldData?.chat_bg_key),
       supabase.from('user_backgrounds').update({ chat_bg_url: null, chat_bg_key: null }).eq('user_id', userId)
     ]);
     res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'İşlem başarısız.' }); }
 });
 
 // Katalog ve Çoklu Kaynak Veri Çekme Modülünü Bağla
 require('./catalog.js')(app, supabase, fetchWithTimeout);
+
+// Multer ve genel hata yakalayıcı (iç hata detaylarını sızdırmaz)
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'Dosya çok büyük.' });
+  console.error('[hata]', err && err.message);
+  res.status(500).json({ error: 'Sunucu hatası.' });
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Sunucu ${PORT} portunda çalışıyor.`));

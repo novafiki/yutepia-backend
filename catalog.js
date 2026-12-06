@@ -129,8 +129,8 @@ module.exports = function (app, supabase, fetchWithTimeout) {
       if (search) gogUrl += `&query=like:${encodeURIComponent(search)}`;
 
       if (filters.genres && filters.genres.length > 0) {
-        const slugs = filters.genres.map(g => GOG_GENRE_SLUGS[g] || g.toLowerCase().replace(/\s+/g, '-'));
-        gogUrl += `&genres=in:${slugs.join(',')}`;
+        const slugs = filters.genres.map(g => GOG_GENRE_SLUGS[g] || g.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '')).filter(Boolean);
+        if (slugs.length > 0) gogUrl += `&genres=in:${encodeURIComponent(slugs.join(','))}`;
       }
 
       const res = await safeProviderFetch('gog', 300, gogUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 4800);
@@ -328,15 +328,16 @@ module.exports = function (app, supabase, fetchWithTimeout) {
   }
 
   app.get('/catalog/query', async (req, res) => {
-    const category = (req.query.category || 'anime').trim().toLowerCase();
-    const q = (req.query.q || '').trim();
-    const studio = (req.query.studio || '').trim();
-    const sort = (req.query.sort || 'best').trim().toLowerCase();
-    const page = Math.max(1, Number(req.query.page) || 1);
+    const str = (v, max) => (typeof v === 'string' ? v : '').trim().slice(0, max);
+    const category = str(req.query.category, 20).toLowerCase() || 'anime';
+    const q = str(req.query.q, 100);
+    const studio = str(req.query.studio, 100);
+    const sort = str(req.query.sort, 20).toLowerCase() || 'best';
+    const page = Math.min(500, Math.max(1, Number(req.query.page) || 1));
 
     const filters = {
       studio,
-      genres: req.query.genres ? req.query.genres.split(',').filter(Boolean) : [],
+      genres: str(req.query.genres, 400).split(',').map(g => g.trim().slice(0, 40)).filter(g => /^[\p{L}\p{N} +()\-]+$/u.test(g)).slice(0, 10),
       minYear: Number(req.query.minYear) || null,
       maxYear: Number(req.query.maxYear) || null,
       ageRating: req.query.ageRating || 'all'
